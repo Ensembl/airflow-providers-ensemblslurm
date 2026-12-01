@@ -7,6 +7,7 @@ from ensemblslurm.operators.ensembl_bash import (
     EnsemblBashOperator,
     ICommandBuilder,
     AirflowExceptionWithSlackNotification,
+    nextflow_run_name,
 )
 
 logger = logging.getLogger(__name__)
@@ -137,7 +138,7 @@ class HiveNextflowCommandBuilder(ICommandBuilder):
           --run_mode hive \
           --cmd {hive_cmd} \
           -work-dir "{work_dir}" \
-          -name "{job_name}_{task_try_number}" \
+          -name {nextflow_run_name(f"{job_name}_{task_try_number}")} \
           -resume
         """
 

@@ -3,14 +3,17 @@ Test suite for DynamicNextflowCommandBuilder and NextflowOperator.
 """
 
 import os
+import shutil
+import subprocess
 import pytest
 from unittest.mock import Mock, patch
 
 from ensemblslurm.operators.nextflow import (
     DynamicNextflowCommandBuilder,
     NextflowOperator,
+    uses_exclusive_config,
 )
-from ensemblslurm.operators.ensembl_bash import AirflowExceptionWithSlackNotification
+from ensemblslurm.operators.ensembl_bash import AirflowExceptionWithSlackNotification, nextflow_run_name
 
 
 # ============================================================================
@@ -69,7 +72,7 @@ class TestDynamicNextflowCommandBuilder:
 
         assert "nextflow run main.nf" in command
         assert "-work-dir /test/work" in command
-        assert "-name test_job_1" in command
+        assert f"-name {nextflow_run_name('test_job_1')}" in command
         assert "-resume" in command
         assert "export NXF_WORK=" in command
         assert "mkdir -p" in command
@@ -217,7 +220,216 @@ class TestDynamicNextflowCommandBuilder:
             context=mock_context,
         )
 
-        assert "-name test_job_5" in command
+        assert f"-name {nextflow_run_name('test_job_5')}" in command
+
+
+# ============================================================================
+# TEST fail_on_ignore (errorStrategy 'ignore')
+# ============================================================================
+
+def _build(mock_context, work_dir='/test/work', base_command="nextflow run main.nf", **builder_kwargs):
+    mock_context['params'] = {'work_dir': work_dir, 'web_log_uri': 'https://log.ebi.ac.uk'}
+    with patch('ensemblslurm.operators.nextflow.Variable') as mock_variable:
+        mock_variable.get.return_value = "ens-nf-weblog@2.10.2"
+        return DynamicNextflowCommandBuilder(**builder_kwargs).build_command(
+            base_command=base_command, job_name="test_job", context=mock_context,
+        )
+
+
+class TestFailOnIgnore:
+    """Nextflow exits 0 when failed tasks are ignored, unless workflow.failOnIgnore is set."""
+
+    def test_config_written_and_passed_by_default(self, mock_context):
+        command = _build(mock_context)
+
+        assert 'cat > "/test/work/.test_job_1_airflow.config"' in command
+        assert "workflow.failOnIgnore = true" in command
+        assert "-c /test/work/.test_job_1_airflow.config -resume" in command
+
+    def test_config_written_before_nextflow_runs(self, mock_context):
+        command = _build(mock_context)
+
+        assert command.index("workflow.failOnIgnore = true") < command.index("nextflow run main.nf")
+
+    @pytest.mark.parametrize("value", [False, "false", "0"])
+    def test_disabled_leaves_nextflow_default(self, mock_context, value):
+        command = _build(mock_context, fail_on_ignore=value)
+
+        assert "failOnIgnore" not in command
+        assert "report.overwrite = true" in command  # the restart config is still written
+        assert "-resume" in command
+
+    @patch('ensemblslurm.operators.ensembl_bash.SlurmClientFactory')
+    @patch.dict(os.environ, {'SLURM_JWT': 'test-token'}, clear=False)
+    def test_operator_passes_flag_to_builder(self, mock_factory):
+        default = NextflowOperator(task_id="nf_default", bash_command="nextflow run main.nf")
+        disabled = NextflowOperator(task_id="nf_off", bash_command="nextflow run main.nf", fail_on_ignore=False)
+
+        assert default.command_builder.fail_on_ignore is True
+        assert disabled.command_builder.fail_on_ignore is False
+
+    @pytest.mark.parametrize("command", [
+        "nextflow -C only.config run main.nf",
+        "module load nextflow\nnextflow -q -C only.config run main.nf --step x",
+        "nextflow \\\n    -C only.config \\\n    run main.nf",
+        "$NXF_HOME/bin/nextflow -C only.config run main.nf",
+    ])
+    def test_exclusive_config_warns(self, mock_context, caplog, command):
+        """-C makes Nextflow skip every -c file, so failOnIgnore would silently not apply."""
+        with caplog.at_level("WARNING", logger="ensemblslurm.operators.nextflow"):
+            command_out = _build(mock_context, base_command=command)
+
+        assert uses_exclusive_config(command)
+        assert any("uses -C" in r.message for r in caplog.records)
+        assert "-c /test/work/.test_job_1_airflow.config" in command_out  # still added; harmless
+
+    @pytest.mark.parametrize("command", [
+        "nextflow run main.nf -c refget.config -profile slurm",
+        "nextflow main.nf -c a.config -c b.config",
+        "tar -C /tmp -xf data.tar\nnextflow run main.nf -c refget.config",
+        "make -C src && nextflow run main.nf",
+        "echo nextflow\ncp -C x y",
+    ])
+    def test_no_warning_without_nextflow_dash_capital_c(self, mock_context, caplog, command):
+        with caplog.at_level("WARNING", logger="ensemblslurm.operators.nextflow"):
+            _build(mock_context, base_command=command)
+
+        assert not uses_exclusive_config(command)
+        assert not any("uses -C" in r.message for r in caplog.records)
+
+    def test_no_warning_when_fail_on_ignore_disabled(self, mock_context, caplog):
+        with caplog.at_level("WARNING", logger="ensemblslurm.operators.nextflow"):
+            _build(mock_context, base_command="nextflow -C only.config run main.nf", fail_on_ignore=False)
+
+        assert not any("uses -C" in r.message for r in caplog.records)
+
+
+# ============================================================================
+# TEST automatic restart (TIMEOUT / NODE_FAIL / PREEMPTED resubmits the same script)
+# ============================================================================
+
+def _env_without_restart(**extra):
+    env = {k: v for k, v in os.environ.items() if k != "ENSEMBLSLURM_RESTART"}
+    env.update(extra)
+    return env
+
+
+class TestRestartRunName:
+    """A restart reruns the same script; Nextflow refuses a run name it has already used."""
+
+    @pytest.mark.parametrize("extra_env, expected", [
+        ({}, "test_job_1"),  # first submission: unchanged
+        ({"ENSEMBLSLURM_RESTART": "2"}, "test_job_1-r2"),  # second automatic restart
+    ])
+    def test_run_name_expands_in_shell(self, extra_env, expected):
+        result = subprocess.run(
+            ["bash", "-c", f"printf %s {nextflow_run_name('test_job_1')}"],
+            capture_output=True, text=True, env=_env_without_restart(**extra_env),
+        )
+
+        assert result.stdout == expected
+
+    def test_report_and_trace_overwrite_configured(self, mock_context):
+        command = _build(mock_context)
+
+        assert "report.overwrite = true" in command
+        assert "trace.overwrite = true" in command
+        # file names do not carry the restart suffix, so slurm_runs and the log upload still find them
+        assert "-with-report /test/work/test_job_1_report.html" in command
+        assert "-with-trace /test/work/test_job_1_trace.txt" in command
+
+
+SIMPLE_PIPELINE = """
+process HELLO {
+    output:
+    stdout
+    script:
+    "echo hello"
+}
+workflow {
+    HELLO()
+}
+"""
+
+
+@pytest.mark.skipif(shutil.which("nextflow") is None, reason="needs nextflow (>= 24.10) on PATH")
+def test_restart_with_real_nextflow(tmp_path, mock_context):
+    """Rerun the same job script as _restart_job does: it must resume, not die on the run name."""
+    (tmp_path / "main.nf").write_text(SIMPLE_PIPELINE)
+    work_dir = tmp_path / "work"
+    script = _build(mock_context, work_dir=str(work_dir), base_command=f"nextflow -q run {tmp_path / 'main.nf'}")
+
+    def run(**extra_env):
+        return subprocess.run(
+            ["bash", "-c", script], capture_output=True, text=True, timeout=300, env=_env_without_restart(**extra_env)
+        )
+
+    first = run()
+    assert first.returncode == 0, first.stdout + first.stderr
+
+    same_name = run()  # what a restart did before: same -name
+    assert same_name.returncode != 0
+    assert "already used" in same_name.stdout + same_name.stderr
+
+    restart = run(ENSEMBLSLURM_RESTART="1")
+    assert restart.returncode == 0, restart.stdout + restart.stderr
+    assert "test_job_1-r1" in (work_dir / "test_job_1_report.html").read_text()  # report rewritten
+    assert "CACHED" in (work_dir / "test_job_1_trace.txt").read_text()  # -resume reused the first run
+
+
+IGNORING_PIPELINE = """
+process IGNORED {
+    errorStrategy 'ignore'
+    tag "$x"
+    input: val x
+    output: val x
+    script: "if [ $x = b ]; then exit 3; fi; echo ok"
+}
+process RETRIED {
+    errorStrategy { task.attempt < 2 ? 'retry' : 'terminate' }
+    maxRetries 2
+    script: "if [ ${task.attempt} = 1 ]; then exit 4; fi; echo ok"
+}
+workflow {
+    IGNORED(channel.of('a', 'b', 'c'))
+    RETRIED()
+}
+"""
+
+CLEAN_PIPELINE = """
+process RETRIED {
+    errorStrategy { task.attempt < 2 ? 'retry' : 'terminate' }
+    maxRetries 2
+    script: "if [ ${task.attempt} = 1 ]; then exit 4; fi; echo ok"
+}
+workflow {
+    RETRIED()
+}
+"""
+
+
+@pytest.mark.skipif(shutil.which("nextflow") is None, reason="needs nextflow (>= 24.10) on PATH")
+@pytest.mark.parametrize(
+    "pipeline, fail_on_ignore, expected_rc",
+    [
+        (IGNORING_PIPELINE, True, 1),  # one task ignored -> run fails
+        (IGNORING_PIPELINE, False, 0),  # Nextflow default: ignored failures still exit 0
+        (CLEAN_PIPELINE, True, 0),  # failed once, passed on retry: not an ignored task
+    ],
+)
+def test_fail_on_ignore_with_real_nextflow(tmp_path, mock_context, pipeline, fail_on_ignore, expected_rc):
+    """Run the generated job script with a real Nextflow, so the config is known to take effect."""
+    (tmp_path / "main.nf").write_text(pipeline)
+    script = _build(
+        mock_context,
+        work_dir=str(tmp_path / "work"),
+        base_command=f"nextflow -q run {tmp_path / 'main.nf'}",
+        fail_on_ignore=fail_on_ignore,
+    )
+
+    result = subprocess.run(["bash", "-c", script], capture_output=True, text=True, timeout=300)
+
+    assert result.returncode == expected_rc, result.stdout + result.stderr
 
 
 # ============================================================================
@@ -287,7 +499,7 @@ class TestNextflowOperator:
         operator.pre_execute(mock_context)
 
         assert operator.job_name == "my_nf_job"
-        assert "-name my_nf_job_1" in operator.ensembl_cmd
+        assert f"-name {nextflow_run_name('my_nf_job_1')}" in operator.ensembl_cmd
 
     @patch('ensemblslurm.operators.ensembl_bash.SlurmClientFactory')
     @patch.dict(os.environ, {'SLURM_JWT': 'test-token'}, clear=False)

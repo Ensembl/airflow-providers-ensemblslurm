@@ -235,3 +235,9 @@ pyslurmutils.client.rest.api.slurm_endpoints.ENDPOINTS.update({
 
 # Monkey patch the module v0_0_42 with a pydantic model SlurmDBJobResponse200
 pyslurmutils.client.rest.api.v0_0_42.SlurmDBJobResponse200 = SlurmDBJobResponseWrapper
+
+# Route all pyslurmutils HTTP calls through one pooled session (keep-alive, retries, timeouts)
+# so we open far fewer connections through the outbound proxy. See http_session.py.
+from . import http_session  # noqa: E402
+
+http_session.install()

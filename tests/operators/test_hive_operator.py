@@ -11,7 +11,7 @@ from ensemblslurm.operators.hive import (
     HiveNextflowCommandBuilder,
     HiveNextflowOperator,
 )
-from ensemblslurm.operators.ensembl_bash import AirflowExceptionWithSlackNotification
+from ensemblslurm.operators.ensembl_bash import AirflowExceptionWithSlackNotification, nextflow_run_name
 
 
 # ============================================================================
@@ -246,7 +246,7 @@ class TestHiveNextflowCommandBuilder:
         assert "/test/script.nf" in command
         assert "--run_mode hive" in command
         assert "/test/work" in command
-        assert "-name \"test_job_1\"" in command
+        assert f"-name {nextflow_run_name('test_job_1')}" in command
         assert "-resume" in command
         assert "init_pipeline.pl MyPipeline::Conf -pipeline_name test_job" in command
 

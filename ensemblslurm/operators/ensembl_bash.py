@@ -18,7 +18,19 @@ from ensemblslurm.clients.ensembl_slurmdb_api.ensembl_slurm_client import SlurmJ
 from ensemblslurm.clients.es_client import fetch_latest_event_record
 from ensemblslurm.hooks.ensembl_slack import EnsemblSlackNotifier
 from ensemblslurm.triggers.slurm_job import TERMINAL_STATES, SlurmJobTrigger
+from ensemblslurm.utils.log_store import (
+    LogStoreConfig,
+    ObjectStore,
+    artifact_key,
+    artifact_prefix,
+    build_curl_upload_script,
+    expected_artifacts,
+    slurm_log_filenames,
+)
 from ensemblslurm.utils.slurm_child_jobs import cancel_child_jobs
+
+NFS_LOG_COPY_DIR = "/nfs/public/rw/ens_automation/k8s_logs/"  # HPC path of the shared NFS export
+NFS_LOG_READ_DIR = "/opt/airflow/codon/ens_automation/k8s_logs/"  # same export, as mounted in k8s
 
 
 def as_bool(value: Any) -> bool:
@@ -65,6 +77,16 @@ def format_kv_table(title: str, rows: List[tuple], width: int = 88) -> str:
 # Head-job endings caused by the cluster rather than the pipeline. A resubmit (Nextflow -resume
 # skips finished tasks) can succeed; FAILED / OUT_OF_MEMORY / CANCELLED would just repeat.
 RESTARTABLE_STATES = frozenset({"TIMEOUT", "NODE_FAIL", "PREEMPTED"})
+
+# Set in the job environment of an automatic restart (1, 2, ...); unset on the first submission.
+# The resubmitted script is the same text, and Nextflow refuses a -name it has already used in that
+# launch directory ("Run name ... has been already used"), so run names add a suffix from this.
+RESTART_ENV_VAR = "ENSEMBLSLURM_RESTART"
+
+
+def nextflow_run_name(name: str) -> str:
+    """Quoted shell word for `-name`: `name` on the first submission, `name-r<N>` on restart N."""
+    return f'"{name}${{{RESTART_ENV_VAR}:+-r${RESTART_ENV_VAR}}}"'
 
 
 class JobStatus(str, Enum):
@@ -599,7 +621,7 @@ EOCMD
       --run_mode bash \\
       --cmd "bash {bash_cmd_file}" \\
       -work-dir "{work_dir}" \\
-      -name "{name.lower()}" \\
+      -name {nextflow_run_name(name.lower())} \\
       -resume
     """
         return job_script
@@ -880,7 +902,9 @@ class EnsemblBashOperator(BashOperator):
         partition: Optional[str] = "standard",
         time_limit: str = "7D",
         memory_per_node: str = "2GB",
-        check_interval: int = 120,
+        # Seconds between Slurm status polls. Each poll goes through the outbound proxy,
+        # and pipeline jobs run for minutes to hours, so 5 minutes is the default.
+        check_interval: int = 300,
         log_directory: str = "airflow_logs",
         slack_conn_id: str = "airflow-slack-notification",
         run_defer: int = 1,
@@ -1076,7 +1100,7 @@ class EnsemblBashOperator(BashOperator):
             if self.run_defer:
                 self._defer_monitoring(context, self.job_info.job_id)
             else:
-                status = self.job_service.wait_for_job(self.job_info.job_id, period=30)
+                status = self.job_service.wait_for_job(self.job_info.job_id, period=self.check_interval)
                 self.job_info.status = status
 
                 if status != "COMPLETED":
@@ -1106,7 +1130,17 @@ class EnsemblBashOperator(BashOperator):
         )
 
     def _restart_job(self, context: Context, job_name: str, bash_command: str, restarts: int) -> None:
-        """Resubmit the head job (Nextflow -resume skips finished work) and defer on the new job."""
+        """Resubmit the head job (Nextflow -resume skips finished work) and defer on the new job.
+
+        The script is resubmitted unchanged; RESTART_ENV_VAR in the job environment gives the Nextflow
+        run a new -name. pre_execute rebuilds the environment whenever the task resumes, so the value
+        set here applies to this submission only.
+        """
+        parameters = self.job_service.client._parameters
+        environment = dict(parameters.get("environment") or {})
+        environment[RESTART_ENV_VAR] = str(restarts)
+        parameters["environment"] = environment
+
         job_id = self.job_service.submit_job(bash_command, job_name)
         self.job_info = JobInfo(job_id=job_id, job_name=job_name, bash_command=bash_command)
         logging.warning(f"Restarted '{job_name}' as SLURM job {job_id} (restart {restarts}/{self.max_restarts})")
@@ -1123,12 +1157,12 @@ class EnsemblBashOperator(BashOperator):
         self._defer_until_job_finishes(job_id, job_name, bash_command, restarts)
 
     def _defer_monitoring(self, context: Context, job_id: int) -> None:
-        """Defer job monitoring."""
-        slurm_job_status = self.job_service.get_job_status_from_slurmdb(job_id)
-        status = slurm_job_status.status
-        self.job_info.status = status
+        """Defer job monitoring.
 
-        logging.info(f"Deferring monitoring for job {job_id} with status {status}")
+        No status call here: SlurmJobTrigger polls straight away, so a check before deferring
+        was one extra request through the proxy per task and one more place to fail.
+        """
+        logging.info(f"Deferring monitoring for job {job_id} to SlurmJobTrigger")
 
         self._defer_until_job_finishes(job_id, self.job_name, self.ensembl_cmd)
 
@@ -1148,20 +1182,19 @@ class EnsemblBashOperator(BashOperator):
                     f"Lost track of SLURM job {job_id}: {event.get('message')}"
                 )
 
-            if isinstance(event, dict) and event.get("status") in TERMINAL_STATES:
-                status = event["status"]
-            else:
-                # Resumed by a legacy TimeDeltaTrigger (task deferred before this
-                # version was deployed): check once, then hand over to SlurmJobTrigger.
-                status = self.job_service.get_job_status_from_slurmdb(job_id).status
+            if not (isinstance(event, dict) and event.get("status") in TERMINAL_STATES):
+                # Resumed by a legacy TimeDeltaTrigger (task deferred before this version was
+                # deployed): hand over to SlurmJobTrigger without polling here. The trigger checks
+                # at once and tolerates transient Slurm/proxy errors; a direct call here failed
+                # the whole task on a single proxy timeout.
+                logging.info(f"Job {job_id}: no terminal event, handing monitoring to SlurmJobTrigger")
+                self._defer_until_job_finishes(job_id, job_name, bash_command, restarts)
+                return  # defer() raises TaskDeferred; kept explicit for readability
 
+            status = event["status"]
             self.job_info = JobInfo(
                 job_id=job_id, job_name=job_name, bash_command=bash_command, status=status
             )
-
-            if status not in TERMINAL_STATES:
-                logging.info(f"Job {job_id} status: {status}, continuing to monitor")
-                self._defer_until_job_finishes(job_id, job_name, bash_command, restarts)
 
             logging.info(f"Job {job_id} reached terminal state: {status}")
 
@@ -1183,19 +1216,21 @@ class EnsemblBashOperator(BashOperator):
     def post_execute(self, context: Any, result: Any = None) -> None:
         """Post-execution operations."""
 
-        msg = format_kv_table(
-            "POST EXECUTION SUMMARY",
-            [
-                ("Task", self.task_id),
-                ("Job Name", self.job_info.job_name),
-                ("Job ID", self.job_info.job_id),
-                ("Status", self.job_info.status),
-                ("Log Directory", f"{self.cwd}/{self.log_directory}/{self.job_name}"),
-                ("CWD", f"{self.cwd}/{self.job_name}/"),
-                (None, " Command:"),
-                (None, textwrap.indent(self.bash_command.strip(), "   ")),
-            ],
-        )
+        log_store = self._resolve_log_store(context)
+        try_number = context["ti"].try_number
+        rows = [
+            ("Task", self.task_id),
+            ("Job Name", self.job_info.job_name),
+            ("Job ID", self.job_info.job_id),
+            ("Status", self.job_info.status),
+            ("Log Directory", f"{self.cwd}/{self.log_directory}/{self.job_name}"),
+            ("CWD", f"{self.cwd}/{self.job_name}/"),
+        ]
+        if log_store and log_store.is_object_store:
+            prefix = artifact_prefix(log_store.prefix, self.job_info.job_name, try_number)
+            rows.append(("Log Store", f"s3://{log_store.bucket}/{prefix}/"))
+        rows += [(None, " Command:"), (None, textwrap.indent(self.bash_command.strip(), "   "))]
+        msg = format_kv_table("POST EXECUTION SUMMARY", rows)
 
         try:
             if self.job_info.status == "SKIPPED":
@@ -1203,28 +1238,8 @@ class EnsemblBashOperator(BashOperator):
                 logging.info(msg)
                 return
 
-            logging.info("Fetching Logs from slurm .......")
-            # Todo: Copy the logs to the log directory by another slurm job
-            copy_job_status = self.copy_k8s_logs()
-
-            if copy_job_status == "COMPLETED":
-                # Todo: read the log file from the k8s mounted /nfs/public
-                logging.info(f"Logs copied successfully for job {self.job_info.job_name}")
-                logging.info("************************Slurm Logs****************************************")
-                # Open and read the log files from the k8s log directory and push to xcom for notification
-                base_path = "/opt/airflow/codon/ens_automation/k8s_logs/"
-                slurm_log_files =  [f"{self.job_info.job_name}.{self.job_info.job_id}.out", f"{self.job_info.job_name}.{self.job_info.job_id}.err"]
-                for slurm_log_file in slurm_log_files:
-                    slurm_log_file = os.path.join(base_path, slurm_log_file)
-                    if os.path.exists(slurm_log_file):
-                        with open(slurm_log_file, "r") as f:
-                            for line in f:
-                                logging.info(line.strip())
-                    else:
-                        logging.warning(f"Log file {slurm_log_file} not found in k8s log directory")
-
-            else:
-                logging.error(f"Log Files copy job failed with status: {copy_job_status}")
+            if log_store is not None:
+                self._collect_job_logs(log_store, try_number)
 
             if self.job_info.status != "COMPLETED":
                 logging.error(msg)
@@ -1236,27 +1251,104 @@ class EnsemblBashOperator(BashOperator):
                 str(e), context, self.notification_config.slack_conn_id
             )
 
-    def copy_k8s_logs(self):
-        """Copy logs from the job directory to the k8s log directory"""
-        k8s_log_location = "/nfs/public/rw/ens_automation/k8s_logs/"
-        slurm_copy_client = SlurmClientFactory.create_client(
-            self.slurm_config, f"{self.job_info.job_name}_copy_logs"
-        )
+    def _resolve_log_store(self, context: Any) -> Optional[LogStoreConfig]:
+        """Log store for this run; None (logs skipped, task not failed) if the settings are invalid."""
+        try:
+            dag_run = context.get("dag_run")
+            return LogStoreConfig.from_airflow((dag_run.conf if dag_run else None) or {})
+        except Exception as e:
+            logging.error(f"Invalid Slurm log store settings, Slurm logs will not be fetched: {e}")
+            return None
+
+    def _collect_job_logs(self, log_store: LogStoreConfig, try_number: int) -> None:
+        """
+        Upload the head job's artifacts and print its Slurm .out/.err into the task log.
+        Log retrieval problems are logged, never raised: they must not fail (or mask) the job's own result.
+        """
+        try:
+            logging.info("Fetching Logs from slurm .......")
+            copy_job_status = self.upload_job_artifacts(log_store, try_number)
+            if copy_job_status != "COMPLETED":
+                logging.error(f"Log Files copy job failed with status: {copy_job_status}")
+                return
+
+            logging.info(f"Logs copied successfully for job {self.job_info.job_name}")
+            logging.info("************************Slurm Logs****************************************")
+            if log_store.is_object_store:
+                self._log_object_store_files(log_store, try_number)
+            else:
+                self._log_nfs_files()
+        except Exception as e:
+            logging.error(f"Could not fetch Slurm logs for job {self.job_info.job_name}: {e}")
+
+    def _log_nfs_files(self) -> None:
+        for name in slurm_log_filenames(self.job_info.job_name, self.job_info.job_id):
+            slurm_log_file = os.path.join(NFS_LOG_READ_DIR, name)
+            if os.path.exists(slurm_log_file):
+                with open(slurm_log_file, "r") as f:
+                    for line in f:
+                        logging.info(line.strip())
+            else:
+                logging.warning(f"Log file {slurm_log_file} not found in k8s log directory")
+
+    def _log_object_store_files(self, log_store: LogStoreConfig, try_number: int) -> None:
+        store = ObjectStore(log_store.conn_id, log_store.bucket)
+        for name in slurm_log_filenames(self.job_info.job_name, self.job_info.job_id):
+            key = artifact_key(log_store.prefix, self.job_info.job_name, try_number, name)
+            result = store.read_tail(key)
+            if result is None:
+                logging.warning(f"Log file {store.uri(key)} not found in the log store")
+                continue
+            text, truncated = result
+            if truncated:
+                logging.info(f"(showing the end of {store.uri(key)}; the full file is in the log store)")
+            for line in text.splitlines():
+                logging.info(line.strip())
+
+    def upload_job_artifacts(self, log_store: Optional[LogStoreConfig] = None, try_number: int = 1) -> str:
+        """
+        Copy the head job's Slurm logs and Nextflow reports where Airflow can read them, using a small job on
+        the datamover partition (it also works after TIMEOUT/OOM, when the head job itself could not).
+
+        - nfs: cp to the shared NFS export (legacy).
+        - objectscale: curl to pre-signed PUT URLs, so HPC needs no object-store credentials.
+
+        Returns:
+            Final status of the copy job
+        """
+        log_store = log_store or LogStoreConfig()
+        job_name = self.job_info.job_name
+        copy_job_name = f"{job_name}_copy_logs"
+        slurm_copy_client = SlurmClientFactory.create_client(self.slurm_config, copy_job_name)
         slurm_copy_client._parameters["partition"] = "datamover"
         job_service = SlurmJobService(slurm_copy_client, 90)
-        copy_sources = [
-            f"{self.cwd}/{self.log_directory}/{self.job_info.job_name}.{self.job_info.job_id}.*",
-            f"{self.cwd}/{self.job_info.job_name}/{self.job_info.job_name}_*_report.html",
-            f"{self.cwd}/{self.job_info.job_name}_*_report.html",
-        ]
-        copy_command = f"shopt -s nullglob; cp -r {' '.join(copy_sources)}  {k8s_log_location} "
-        copy_job_id = job_service.submit_job(copy_command, f"{self.job_info.job_name}_copy_logs")
-        logging.info(
-            f"Copying logs for job {self.job_info.job_name} from {self.cwd}/{self.log_directory}/ to {k8s_log_location}"
-        )
-        copy_job_status = self.job_service.wait_for_job(copy_job_id, period=5)
 
-        return copy_job_status
+        if log_store.is_object_store:
+            store = ObjectStore(log_store.conn_id, log_store.bucket)
+            uploads = [
+                (path, store.presigned_put(artifact_key(log_store.prefix, job_name, try_number, name), log_store.url_expiry))
+                for path, name in expected_artifacts(
+                    self.cwd, self.log_directory, job_name, self.job_info.job_id, try_number
+                )
+            ]
+            copy_command = build_curl_upload_script(uploads)
+            destination = store.uri(artifact_prefix(log_store.prefix, job_name, try_number) + "/")
+        else:
+            copy_sources = [
+                f"{self.cwd}/{self.log_directory}/{job_name}.{self.job_info.job_id}.*",
+                f"{self.cwd}/{job_name}/{job_name}_*_report.html",
+                f"{self.cwd}/{job_name}_*_report.html",
+            ]
+            copy_command = f"shopt -s nullglob; cp -r {' '.join(copy_sources)}  {NFS_LOG_COPY_DIR} "
+            destination = NFS_LOG_COPY_DIR
+
+        copy_job_id = job_service.submit_job(copy_command, copy_job_name)
+        logging.info(f"Copying logs for job {job_name} from {self.cwd}/{self.log_directory}/ to {destination}")
+        return self.job_service.wait_for_job(copy_job_id, period=5)
+
+    def copy_k8s_logs(self):
+        """Deprecated alias of upload_job_artifacts() for the legacy shared-NFS copy."""
+        return self.upload_job_artifacts()
 
     def on_kill(self) -> None:
         """Handle task kill."""
