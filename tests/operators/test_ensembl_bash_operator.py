@@ -12,6 +12,7 @@ VERIFIED AND CORRECTED VERSION
 
 import os
 import pytest
+import requests
 from datetime import timedelta
 from unittest.mock import MagicMock, Mock, patch, PropertyMock, call
 from typing import Dict, Any
@@ -1283,6 +1284,122 @@ class TestEnsemblBashOperator:
         assert "/test/work/test_job/test_job_*_report.html" in copy_command
         assert "/test/work/test_job_*_report.html" in copy_command
 
+
+def _log_store_variables(values):
+    """Variable.get stand-in: the given slurm_log_* settings, defaults for everything else."""
+    return lambda key, default=None: values.get(key, default)
+
+
+OBJECTSCALE_VARIABLES = {"slurm_log_store": "objectscale", "slurm_log_bucket": "logs", "slurm_log_prefix": "slurm"}
+
+
+class TestSlurmLogStore:
+    """Slurm .out/.err and Nextflow reports via the legacy NFS copy or the ObjectScale bucket."""
+
+    @pytest.fixture
+    def operator(self):
+        with patch('ensemblslurm.operators.ensembl_bash.SlurmClientFactory'), \
+                patch.dict(os.environ, {'SLURM_JWT': 'test-token'}):
+            operator = EnsemblBashOperator(
+                task_id="test_task", bash_command="echo 'test'", cwd="/test/work", log_directory="airflow_logs",
+            )
+        operator.job_name = "test_job"
+        operator.job_info = JobInfo(job_id="12345", job_name="test_job", bash_command="echo 'test'", status="COMPLETED")
+        return operator
+
+    @patch('ensemblslurm.operators.ensembl_bash.ObjectStore')
+    @patch('ensemblslurm.operators.ensembl_bash.SlurmClientFactory')
+    def test_upload_job_artifacts_objectscale_uses_presigned_curl(self, mock_factory, mock_store_class, operator):
+        """Objectscale: datamover job curls each expected file to its own pre-signed URL; no globs, no credentials."""
+        from ensemblslurm.utils.log_store import LogStoreConfig
+        copy_client = Mock()
+        copy_client._parameters = {"name": "test_job_copy_logs"}
+        mock_factory.create_client.return_value = copy_client
+        store = mock_store_class.return_value
+        store.presigned_put.side_effect = lambda key, expires: f"https://signed/{key}?exp={expires}"
+        store.uri.side_effect = lambda key="": f"s3://logs/{key}"
+        operator.job_service = Mock()
+        operator.job_service.wait_for_job.return_value = "COMPLETED"
+        config = LogStoreConfig(store="objectscale", bucket="logs", prefix="slurm", conn_id="s3conn", url_expiry=900)
+
+        assert operator.upload_job_artifacts(config, try_number=2) == "COMPLETED"
+
+        mock_store_class.assert_called_once_with("s3conn", "logs")
+        assert copy_client._parameters["partition"] == "datamover"
+        script = copy_client.submit_script.call_args.args[0]
+        assert "upload /test/work/airflow_logs/test_job.12345.out 'https://signed/slurm/test_job/try_2/test_job.12345.out?exp=900'" in script
+        assert "upload /test/work/airflow_logs/test_job.12345.err 'https://signed/slurm/test_job/try_2/test_job.12345.err?exp=900'" in script
+        assert "upload /test/work/test_job/test_job_2_report.html 'https://signed/slurm/test_job/try_2/test_job_2_report.html?exp=900'" in script
+        assert "upload /test/work/test_job_2_report.html 'https://signed/slurm/test_job/try_2/test_job_2_report.html?exp=900'" in script
+        assert "*" not in script and "cp -r" not in script
+
+    @patch('airflow.sdk.Variable.get', side_effect=_log_store_variables(OBJECTSCALE_VARIABLES))
+    @patch('ensemblslurm.operators.ensembl_bash.ObjectStore')
+    def test_post_execute_objectscale_logs_slurm_files(self, mock_store_class, _, operator, mock_context, caplog):
+        """Objectscale: .out/.err read back from the bucket into the task log; a missing file only warns."""
+        store = mock_store_class.return_value
+        store.uri.side_effect = lambda key="": f"s3://logs/{key}"
+        store.read_tail.side_effect = lambda key: ("stdout line 1\nstdout line 2\n", True) if key.endswith(".out") else None
+        operator.upload_job_artifacts = Mock(return_value="COMPLETED")
+
+        with caplog.at_level("INFO"):
+            operator.post_execute(mock_context)
+
+        config, try_number = operator.upload_job_artifacts.call_args.args
+        assert (config.store, config.bucket, config.prefix, try_number) == ("objectscale", "logs", "slurm", 1)
+        store.read_tail.assert_any_call("slurm/test_job/try_1/test_job.12345.out")
+        messages = [r.message for r in caplog.records]
+        assert "stdout line 1" in messages and "stdout line 2" in messages
+        assert any("showing the end of s3://logs/slurm/test_job/try_1/test_job.12345.out" in m for m in messages)
+        assert any("s3://logs/slurm/test_job/try_1/test_job.12345.err not found" in m for m in messages)
+        summary = next(m for m in messages if "POST EXECUTION SUMMARY" in m)
+        assert "Log Store     : s3://logs/slurm/test_job/try_1/" in summary
+
+    @patch('airflow.sdk.Variable.get', side_effect=_log_store_variables({}))
+    def test_post_execute_defaults_to_nfs(self, _, operator, mock_context):
+        operator.upload_job_artifacts = Mock(return_value="FAILED")
+
+        operator.post_execute(mock_context)
+
+        config, _try = operator.upload_job_artifacts.call_args.args
+        assert config.store == "nfs"
+
+    @patch('airflow.sdk.Variable.get', side_effect=_log_store_variables(OBJECTSCALE_VARIABLES))
+    def test_post_execute_log_errors_do_not_fail_successful_job(self, _, operator, mock_context, caplog):
+        operator.upload_job_artifacts = Mock(side_effect=RuntimeError("slurmrestd down"))
+
+        operator.post_execute(mock_context)  # must not raise
+
+        assert any("Could not fetch Slurm logs" in r.message and "slurmrestd down" in r.message for r in caplog.records)
+
+    @patch('airflow.sdk.Variable.get', side_effect=_log_store_variables({"slurm_log_store": "objectscale"}))
+    def test_post_execute_invalid_settings_skip_logs(self, _, operator, mock_context, caplog):
+        """Objectscale without a bucket: logs skipped with an error, the job result is unaffected."""
+        operator.upload_job_artifacts = Mock()
+
+        operator.post_execute(mock_context)
+
+        operator.upload_job_artifacts.assert_not_called()
+        assert any("Invalid Slurm log store settings" in r.message for r in caplog.records)
+
+    @patch('airflow.sdk.Variable.get', side_effect=_log_store_variables(OBJECTSCALE_VARIABLES))
+    @patch('ensemblslurm.operators.ensembl_bash.ObjectStore')
+    def test_post_execute_failed_job_collects_logs_then_raises(self, mock_store_class, _, operator, mock_context):
+        mock_store_class.return_value.read_tail.return_value = None
+        operator.job_info.status = "FAILED"
+        operator.upload_job_artifacts = Mock(return_value="COMPLETED")
+
+        with pytest.raises(AirflowExceptionWithSlackNotification):
+            operator.post_execute(mock_context)
+
+        operator.upload_job_artifacts.assert_called_once()
+
+    def test_copy_k8s_logs_alias_uses_nfs(self, operator):
+        operator.upload_job_artifacts = Mock(return_value="COMPLETED")
+
+        assert operator.copy_k8s_logs() == "COMPLETED"
+        operator.upload_job_artifacts.assert_called_once_with()
+
     @patch('ensemblslurm.operators.ensembl_bash.SlurmClientFactory')
     @patch.dict(os.environ, {'SLURM_JWT': 'test-token'})
     def test_on_kill(self, mock_factory):
@@ -1318,8 +1435,7 @@ class TestDeferredMonitoring:
     @patch('ensemblslurm.operators.ensembl_bash.SlurmClientFactory')
     @patch.dict(os.environ, {'SLURM_JWT': 'test-token'})
     def test_defer_monitoring_uses_slurm_job_trigger(self, mock_factory, mock_slurm_client, mock_context):
-        """Test _defer_monitoring defers once with a SlurmJobTrigger for the job."""
-        mock_slurm_client.get_job_status_from_slurmdb.return_value = SlurmJobStatus(status="RUNNING")
+        """Test _defer_monitoring defers once with a SlurmJobTrigger for the job, without polling first."""
         operator = self._operator(mock_slurm_client)
         operator.job_info = JobInfo(job_id=12345, job_name="test_job", bash_command="echo 'prepared'")
 
@@ -1335,6 +1451,8 @@ class TestDeferredMonitoring:
         assert deferred.value.kwargs == {
             "job_id": 12345, "job_name": "test_job", "bash_command": "echo 'prepared'", "restarts": 0
         }
+        # The trigger polls straight away; an extra call here was one more request through the proxy.
+        mock_slurm_client.get_job_status_from_slurmdb.assert_not_called()
 
     @patch('ensemblslurm.operators.ensembl_bash.SlurmClientFactory')
     @patch.dict(os.environ, {'SLURM_JWT': 'test-token'})
@@ -1356,8 +1474,7 @@ class TestDeferredMonitoring:
     @patch('ensemblslurm.operators.ensembl_bash.SlurmClientFactory')
     @patch.dict(os.environ, {'SLURM_JWT': 'test-token'})
     def test_monitor_job_legacy_resume_hands_over_to_trigger(self, mock_factory, mock_slurm_client, mock_context):
-        """Test a resume from a legacy TimeDeltaTrigger checks once, then defers to SlurmJobTrigger."""
-        mock_slurm_client.get_job_status_from_slurmdb.return_value = SlurmJobStatus(status="RUNNING")
+        """Test a resume from a legacy TimeDeltaTrigger defers to SlurmJobTrigger without polling here."""
         operator = self._operator(mock_slurm_client)
 
         with pytest.raises(TaskDeferred) as deferred:
@@ -1366,8 +1483,61 @@ class TestDeferredMonitoring:
             )
 
         assert isinstance(deferred.value.trigger, SlurmJobTrigger)
-        assert operator.job_info.status == "RUNNING"
-        mock_slurm_client.get_job_status_from_slurmdb.assert_called_once_with(12345)
+        assert deferred.value.kwargs["job_id"] == 12345
+        mock_slurm_client.get_job_status_from_slurmdb.assert_not_called()
+
+    @patch('ensemblslurm.operators.ensembl_bash.SlurmClientFactory')
+    @patch.dict(os.environ, {'SLURM_JWT': 'test-token'})
+    def test_monitor_job_legacy_resume_survives_slurm_outage(self, mock_factory, mock_slurm_client, mock_context):
+        """A proxy/Slurm error at resume time must not fail the task: the trigger owns the retries."""
+        mock_slurm_client.get_job_status_from_slurmdb.side_effect = requests.exceptions.ProxyError(
+            "Unable to connect to proxy"
+        )
+        operator = self._operator(mock_slurm_client)
+
+        with pytest.raises(TaskDeferred):
+            operator._monitor_job(
+                mock_context, event=None, job_id=12345, job_name="test_job", bash_command="echo 'prepared'"
+            )
+
+    @patch('ensemblslurm.operators.ensembl_bash.SlurmClientFactory')
+    @patch.dict(os.environ, {'SLURM_JWT': 'test-token'})
+    def test_monitor_job_restart_keeps_restart_count(self, mock_factory, mock_slurm_client, mock_context):
+        """A legacy resume carries the restart counter into the new trigger."""
+        operator = self._operator(mock_slurm_client)
+
+        with pytest.raises(TaskDeferred) as deferred:
+            operator._monitor_job(
+                mock_context, event=None, job_id=12345, job_name="test_job",
+                bash_command="echo 'prepared'", restarts=1,
+            )
+
+        assert deferred.value.kwargs["restarts"] == 1
+
+    @patch('ensemblslurm.operators.ensembl_bash.SlurmClientFactory')
+    @patch.dict(os.environ, {'SLURM_JWT': 'test-token'})
+    def test_non_deferred_wait_uses_check_interval(self, mock_factory, mock_slurm_client, mock_context):
+        """run_defer=0 polls every check_interval, not a hard-coded 30s."""
+        operator = EnsemblBashOperator(
+            task_id="test_task", bash_command="echo 'test'", check_interval=600, run_defer=0
+        )
+        operator.job_name = "test_job"
+        operator.ensembl_cmd = "echo 'prepared'"
+        operator.job_service = Mock()
+        operator.job_service.get_job_status_and_id_by_name.return_value = None
+        operator.job_service.submit_job.return_value = 12345
+        operator.job_service.wait_for_job.return_value = "COMPLETED"
+        mock_context["dag_run"].conf = {}
+
+        operator.execute(mock_context)
+
+        operator.job_service.wait_for_job.assert_called_once_with(12345, period=600)
+
+    @patch('ensemblslurm.operators.ensembl_bash.SlurmClientFactory')
+    @patch.dict(os.environ, {'SLURM_JWT': 'test-token'})
+    def test_default_check_interval_is_five_minutes(self, mock_factory):
+        operator = EnsemblBashOperator(task_id="test_task", bash_command="echo 'test'")
+        assert operator.check_interval == 300
 
     @patch('ensemblslurm.operators.ensembl_bash.Variable')
     @patch('ensemblslurm.operators.ensembl_bash.SlurmClientFactory')
@@ -1407,6 +1577,8 @@ class TestDeferredMonitoring:
 
         operator.job_service.cancel_child_jobs.assert_called_once_with("test_job")
         mock_slurm_client.submit_script.assert_called_once_with("echo 'prepared'")
+        # same script, but the job environment tells Nextflow to use a new run name
+        assert mock_slurm_client._parameters["environment"]["ENSEMBLSLURM_RESTART"] == "1"
         assert deferred.value.trigger.job_id == 67890
         assert deferred.value.kwargs["job_id"] == 67890
         assert deferred.value.kwargs["restarts"] == 1

@@ -28,6 +28,12 @@ dependencies = [
     "apache-airflow-client==3.3.0"
 ]
 
+[project.optional-dependencies]
+# Slurm job logs in an S3-compatible object store (slurm_log_store = "objectscale"), see ensemblslurm/utils/log_store.py
+objectstore = [
+    "apache-airflow-providers-amazon",
+]
+
 [project.urls]
 Homepage = "https://gitlab.ebi.ac.uk"
 Source = "https://gitlab.ebi.ac.uk/ensembl-production/airflow-providers-ensemblslurm/"
