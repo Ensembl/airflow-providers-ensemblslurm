@@ -17,6 +17,14 @@ from ensemblslurm.clients import EnsemblSlurmRestClient
 from ensemblslurm.clients.ensembl_slurmdb_api.ensembl_slurm_client import SlurmJobStatus
 from ensemblslurm.clients.es_client import fetch_latest_event_record
 from ensemblslurm.hooks.ensembl_slack import EnsemblSlackNotifier
+from ensemblslurm.hooks.slurm import (
+    DEFAULT_SLURM_USER,
+    SlurmConnectionSettings,
+    check_slurm_token,
+    env_fallback_slurm_users,
+    get_slurm_connection,
+    slurm_conn_id_for,
+)
 from ensemblslurm.triggers.slurm_job import TERMINAL_STATES, SlurmJobTrigger
 from ensemblslurm.utils.log_store import (
     LogStoreConfig,
@@ -107,7 +115,7 @@ class SlurmConfig:
     url: str = "https://codon-slurm-restd.ebi.ac.uk"
     api_version: str = "0.0.42"
     user: str = "ens2020"
-    token: Optional[str] = None
+    token: Optional[str] = field(default=None, repr=False)  # keep the JWT out of logs and tracebacks
     cwd: Optional[str] = None
     time_limit: int = 1440  # minutes
     memory_mb: int = 2048
@@ -307,6 +315,7 @@ class SlurmConfigBuilder:
         time_limit: str = "7D",
         memory_per_node: str = "2GB",
         log_directory: str = "airflow_logs",
+        require_token: bool = True,
     ) -> SlurmConfig:
         """
         Build SlurmConfig from parameters with environment fallbacks.
@@ -321,6 +330,8 @@ class SlurmConfigBuilder:
             time_limit: Job time limit
             memory_per_node: Memory per node
             log_directory: Log directory path
+            require_token: False skips the token check. Operators build with False when the DAG is
+                parsed and resolve the real token when the task runs (see EnsemblBashOperator).
 
         Returns:
             Configured SlurmConfig instance
@@ -330,12 +341,12 @@ class SlurmConfigBuilder:
         """
         uri = slurm_uri or os.getenv("SLURM_URI", "https://codon-slurm-restd.ebi.ac.uk")
         api_version = slurm_api_version or os.getenv("SLURM_API_VERSION", "0.0.42")
-        user = slurm_user or os.getenv("SLURM_USER", "ens2020")
+        user = slurm_user or os.getenv("SLURM_USER", DEFAULT_SLURM_USER)
         # slurmrestd runs jobs as the token's owner, so the token must match `user`:
         # prefer the per-user SLURM_JWT_<USER> (e.g. SLURM_JWT_ENSOPS), then the shared SLURM_JWT.
         token = slurm_jwt or os.getenv(self.user_jwt_env_var(user)) or os.getenv("SLURM_JWT")
 
-        if not all([uri, api_version, user, token]):
+        if not all([uri, api_version, user, token if require_token else True]):
             raise AirflowException("Missing required SLURM configuration parameters")
 
         cwd_val = cwd or f"/hps/nobackup/flicek/ensembl/production/ensprod/ensembl_airflow/{user}/"
@@ -888,11 +899,13 @@ class EnsemblBashOperator(BashOperator):
         "slurm_uri",
         "slurm_api_version",
         "slurm_user",
+        "slurm_conn_id",
     )
 
     def __init__(
         self,
         job_name: str = "",
+        slurm_conn_id: Optional[str] = None,
         slurm_uri: Optional[str] = None,
         slurm_api_version: Optional[str] = None,
         slurm_user: Optional[str] = None,
@@ -916,8 +929,31 @@ class EnsemblBashOperator(BashOperator):
         use_nextflow: bool = True,
         **kwargs,
     ):
-        """Initialize operator with dependency injection."""
+        """Initialize operator with dependency injection.
+
+        Slurm credentials are resolved when the task runs, not here (see _resolve_slurm_credentials):
+        slurm_conn_id if the DAG or task YAML sets it, else the slurm_jwt_ens2020 connection, else the
+        SLURM_USER / SLURM_JWT_<USER> / SLURM_JWT environment variables. The config built below uses the
+        environment and does not require a token, so a DAG imports without one.
+        """
         super().__init__(**kwargs)
+
+        self.slurm_conn_id = slurm_conn_id
+        # Which Slurm settings the DAG gave explicitly; only those override a connection's values.
+        self._explicit_slurm = {
+            "slurm_uri": slurm_uri is not None,
+            "slurm_api_version": slurm_api_version is not None,
+            "slurm_user": slurm_user is not None,
+            "slurm_jwt": slurm_jwt is not None,
+            "cwd": cwd is not None,
+        }
+        self._slurm_job_settings = {
+            "partition": partition,
+            "time_limit": time_limit,
+            "memory_per_node": memory_per_node,
+            "log_directory": log_directory,
+        }
+        self.slurm_conn_id_used: Optional[str] = None  # set when the task runs
 
         # Store use_nextflow flag
         self.use_nextflow = use_nextflow
@@ -938,6 +974,7 @@ class EnsemblBashOperator(BashOperator):
             time_limit,
             memory_per_node,
             log_directory,
+            require_token=False,
         )
         self.notification_config = self.notification_config_builder.build(
             slack_conn_id, web_log_uri, nf_hive_script_path, required_log_conn_id, log_conn_id
@@ -974,11 +1011,127 @@ class EnsemblBashOperator(BashOperator):
             f"with API version {self.slurm_config.api_version} at {self.slurm_config.url}"
         )
 
+    def _lookup_slurm_connection(self) -> Optional[SlurmConnectionSettings]:
+        """The Slurm connection to use for this run, or None to use the SLURM_JWT* environment variables.
+
+        - slurm_conn_id set in the DAG / YAML: that connection, which must exist. Its login must match an
+          explicit slurm_user.
+        - not set: slurm_jwt_<slurm user>, where the Slurm user is an explicit slurm_user, else SLURM_USER,
+          else ens2020. Only the admin/service accounts in env_fallback_slurm_users() (default ens2020) may
+          fall back to the environment when that connection does not exist; any other user's task fails,
+          so it can never run with another account's deployed token.
+        """
+        explicit_user = self.slurm_user if self._explicit_slurm["slurm_user"] else None
+
+        if self.slurm_conn_id:
+            settings = get_slurm_connection(self.slurm_conn_id)
+            if settings is None:
+                raise AirflowException(
+                    f"Slurm connection '{self.slurm_conn_id}' (slurm_conn_id) does not exist. Create it (Admin > "
+                    "Connections: Slurm user as Login, JWT as Password), or remove slurm_conn_id to use the "
+                    "default credentials."
+                )
+            if explicit_user and settings.user and explicit_user != settings.user:
+                raise AirflowException(
+                    f"slurm_user '{explicit_user}' does not match the login '{settings.user}' of Slurm "
+                    f"connection '{self.slurm_conn_id}'. Jobs run as the token's owner; remove slurm_user "
+                    "or use that user's connection."
+                )
+        else:
+            slurm_user = explicit_user or os.getenv("SLURM_USER") or DEFAULT_SLURM_USER
+            conn_id = slurm_conn_id_for(slurm_user)
+            fallback_users = env_fallback_slurm_users()
+            may_use_environment = slurm_user in fallback_users
+            try:
+                settings = get_slurm_connection(conn_id)
+            except Exception as e:
+                if not may_use_environment:
+                    raise AirflowException(f"Could not read Slurm connection '{conn_id}': {e}") from e
+                logging.warning(f"Could not read Slurm connection '{conn_id}' ({e}); using the environment")
+                return None
+            if settings is None:
+                if may_use_environment:
+                    return None  # admin/service account: SLURM_JWT_<USER> / SLURM_JWT, as before connections
+                raise AirflowException(
+                    f"No Slurm connection for Slurm user '{slurm_user}': create '{conn_id}' (Admin > Connections: "
+                    f"'{slurm_user}' as Login, its JWT as Password), or set slurm_conn_id to your connection. Only "
+                    f"{', '.join(sorted(fallback_users))} may use the SLURM_JWT* environment variables."
+                )
+            if settings.user != slurm_user:
+                raise AirflowException(
+                    f"Slurm connection '{conn_id}' has login '{settings.user}', but this task runs as "
+                    f"'{slurm_user}'. Set its login to '{slurm_user}', or set slurm_conn_id."
+                )
+
+        if not settings.user or not settings.token:
+            raise AirflowException(
+                f"Slurm connection '{settings.conn_id}' needs Login (the Slurm user) and Password (the JWT)"
+            )
+        return settings
+
+    def _resolve_slurm_credentials(self) -> None:
+        """Choose the Slurm account and JWT for this run and rebuild the Slurm client if they changed.
+
+        Runs in the worker every time the task starts or resumes, so connections are never read when the
+        DAG is parsed and the token never goes into the DAG or the trigger table.
+        """
+
+        def explicit(name: str) -> Optional[str]:
+            # The rendered value when the DAG set it; None lets the connection or environment decide.
+            return getattr(self, name) if self._explicit_slurm[name] else None
+
+        settings = None if self._explicit_slurm["slurm_jwt"] else self._lookup_slurm_connection()
+
+        if settings:
+            config = self.slurm_config_builder.build(
+                slurm_uri=explicit("slurm_uri") or settings.url,
+                slurm_api_version=explicit("slurm_api_version") or settings.api_version,
+                slurm_user=settings.user,
+                slurm_jwt=settings.token,
+                cwd=explicit("cwd"),
+                **self._slurm_job_settings,
+            )
+            source = f"connection '{settings.conn_id}'"
+            check_slurm_token(config.token, config.user, source, strict=True)
+        else:
+            # Pre-connection behaviour; raises if no token is found.
+            config = self.slurm_config_builder.build(
+                slurm_uri=explicit("slurm_uri"),
+                slurm_api_version=explicit("slurm_api_version"),
+                slurm_user=explicit("slurm_user"),
+                slurm_jwt=explicit("slurm_jwt"),
+                cwd=explicit("cwd"),
+                **self._slurm_job_settings,
+            )
+            source = "the slurm_jwt argument" if self._explicit_slurm["slurm_jwt"] else (
+                f"environment ({self.slurm_config_builder.user_jwt_env_var(config.user)} or SLURM_JWT)"
+            )
+            # Warnings only: the environment fallback keeps its old behaviour (e.g. SLURM_JWT used for any user).
+            check_slurm_token(config.token, config.user, source, strict=False)
+
+        self.slurm_conn_id_used = settings.conn_id if settings else None
+        logging.info(f"Slurm user '{config.user}' at {config.url}, token from {source}")
+
+        if config == self.slurm_config:
+            return
+        self.slurm_config = config
+        self.slurm_uri = config.url
+        self.slurm_api_version = config.api_version
+        self.slurm_user = config.user
+        self.slurm_jwt = config.token
+        self.cwd = config.cwd
+        self.job_service = SlurmJobService(
+            SlurmClientFactory().create_client(config, self.job_name), self.check_interval
+        )
+        self.notification_service = SlackNotificationService(self.notification_config.slack_conn_id, config)
+
     def _prepare_slurm_job(self, context: Context) -> None:
         """
         Prepare the SLURM job runtime configuration.
-        Updates environment, run_defer, and job_name.
+        Resolves the Slurm credentials, then updates environment, run_defer, and job_name.
         """
+        self._resolve_slurm_credentials()
+
         # Dynamically update SLURM client environment with user env and env_vars
         current_env = self.slurm_config.env.copy()
         if hasattr(self, "env") and self.env:
@@ -1124,6 +1277,8 @@ class EnsemblBashOperator(BashOperator):
                 slurm_uri=self.slurm_config.url,
                 slurm_api_version=self.slurm_config.api_version,
                 slurm_user=self.slurm_config.user,
+                # The connection id only (None = environment); the triggerer reads the token itself.
+                slurm_conn_id=getattr(self, "slurm_conn_id_used", None),
             ),
             method_name="_monitor_job",
             kwargs={"job_id": job_id, "job_name": job_name, "bash_command": bash_command, "restarts": restarts},

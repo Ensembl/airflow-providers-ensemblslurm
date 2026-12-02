@@ -29,8 +29,9 @@ class SlurmJobTrigger(BaseTrigger):
     on every poll.
 
     The SLURM JWT is deliberately not part of the serialized kwargs, so it is
-    never written to the trigger table; it is read from SLURM_JWT in the
-    triggerer's environment instead.
+    never written to the trigger table. The triggerer reads it itself: from the
+    slurm_conn_id connection when the task used one, otherwise from
+    SLURM_JWT_<USER> / SLURM_JWT in the triggerer's environment.
     """
 
     def __init__(
@@ -43,6 +44,7 @@ class SlurmJobTrigger(BaseTrigger):
         slurm_user: Optional[str] = None,
         max_consecutive_errors: int = 5,
         max_unknown_polls: int = 15,
+        slurm_conn_id: Optional[str] = None,
     ):
         super().__init__()
         self.job_id = job_id
@@ -53,6 +55,7 @@ class SlurmJobTrigger(BaseTrigger):
         self.slurm_user = slurm_user
         self.max_consecutive_errors = max_consecutive_errors
         self.max_unknown_polls = max_unknown_polls
+        self.slurm_conn_id = slurm_conn_id
 
     def serialize(self) -> Tuple[str, Dict[str, Any]]:
         return (
@@ -66,10 +69,11 @@ class SlurmJobTrigger(BaseTrigger):
                 "slurm_user": self.slurm_user,
                 "max_consecutive_errors": self.max_consecutive_errors,
                 "max_unknown_polls": self.max_unknown_polls,
+                "slurm_conn_id": self.slurm_conn_id,
             },
         )
 
-    def _get_job_service(self):
+    def _get_job_service(self, slurm_jwt: Optional[str] = None):
         # Imported lazily: the operator module imports this trigger.
         from ensemblslurm.operators.ensembl_bash import (
             ConfigurationParser,
@@ -79,17 +83,44 @@ class SlurmJobTrigger(BaseTrigger):
         )
 
         # Same env fallbacks as the operator (SLURM_URI / SLURM_API_VERSION / SLURM_USER / SLURM_JWT);
-        # raises if SLURM_JWT is missing in the triggerer.
+        # raises if no token is given and none is in the triggerer's environment.
         config = SlurmConfigBuilder(ConfigurationParser()).build(
             slurm_uri=self.slurm_uri,
             slurm_api_version=self.slurm_api_version,
             slurm_user=self.slurm_user,
+            slurm_jwt=slurm_jwt,
         )
         client = SlurmClientFactory.create_client(config, self.job_name)
         return SlurmJobService(client, self.poll_interval)
 
+    async def _aget_job_service(self):
+        """Job service using the task's Slurm connection, or the environment when it had none."""
+        token = None
+        if self.slurm_conn_id:
+            from airflow.exceptions import AirflowException
+
+            from ensemblslurm.hooks.slurm import aget_slurm_connection
+
+            settings = await aget_slurm_connection(self.slurm_conn_id)
+            if not (settings and settings.token):
+                # Do not poll with the environment's token instead: it may belong to another user, who
+                # cannot see this job, so the trigger would only report UNKNOWN until it gave up.
+                raise AirflowException(
+                    f"Slurm connection '{self.slurm_conn_id}' was deleted or lost its token while job "
+                    f"{self.job_id} was running; the job may still be running in Slurm. Restore the "
+                    "connection, then clear the task to reattach to the job."
+                )
+            token = settings.token
+        return self._get_job_service(slurm_jwt=token)
+
     async def run(self) -> AsyncIterator[TriggerEvent]:
-        job_service = self._get_job_service()
+        try:
+            job_service = await self._aget_job_service()
+        except Exception as e:
+            # Reported to the task (_monitor_job raises with this message) instead of crashing the trigger.
+            logging.error(f"Cannot poll SLURM job {self.job_id}: {e}")
+            yield TriggerEvent({"job_id": self.job_id, "status": "ERROR", "message": str(e)})
+            return
         consecutive_errors = 0
         consecutive_unknown = 0
 

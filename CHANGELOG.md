@@ -36,6 +36,33 @@ Apache Airflow version the provider is pinned to: tag `3.3.1` pins `apache-airfl
 
   - New optional install extra `objectstore`, which adds `apache-airflow-providers-amazon`:
     `pip install "airflow-providers-ensemblslurm[objectstore]"`.
+- **Slurm credentials from Airflow connections.** Each user's JWT can live in a connection named
+  `slurm_jwt_<airflow_username>` instead of a CI/CD-deployed environment variable.
+  - New operator and `@ensemblslurm_task` parameter `slurm_conn_id`, usable in DAGs and task YAML.
+    Without it, a task that runs as Slurm user `svc_admin` uses `slurm_jwt_svc_admin`.
+  - Without `slurm_conn_id`, the connection is `slurm_jwt_<slurm user>`; the Slurm user defaults to
+    `DEFAULT_SLURM_USER` (the admin/service account).
+  - Only the admin/service account (`DEFAULT_SLURM_USER`; configurable with `[ensemblslurm] env_fallback_slurm_users`)
+    may still fall back to the `SLURM_JWT_<USER>` / `SLURM_JWT` environment variables when its connection
+    is missing. A task for any other Slurm user fails without its connection. Existing deployments keep
+    working while every task runs as the admin/service account.
+  - New `slurm` connection type (`SlurmHook`), with UI fields for the slurmrestd URL, Slurm user and JWT.
+    `http` connections work too.
+  - Credentials are resolved when the task runs, so a DAG no longer needs a token to be parsed.
+  - `SlurmJobTrigger` stores only the connection id, and the triggerer reads the token itself.
+  - A `slurm_conn_id` that names a missing connection fails the task instead of falling back to the
+    environment.
+  - Tokens are checked against their `sun` (owner) and `exp` (expiry) claims. For a connection, a wrong
+    owner or an expired token fails the task; for the environment, both are only logged. A warning is
+    logged 14 days before expiry.
+  - If a connection disappears while a task is deferred, the trigger reports the error to the task instead
+    of polling with another token. A triggerer with no token at all now fails the task with the reason
+    instead of crashing the trigger.
+- **Each user sees only their own Slurm connection.** New `EnsemblFabAuthManager` (optional extra
+  `fab`): a non-admin user can list, create, edit, test and delete only `slurm_jwt_<username>`. Admins
+  (configurable with `[ensemblslurm] connection_admin_roles`) keep FAB's normal behaviour. A provider
+  plugin adds the API middleware this needs. It covers the UI and REST API only, not connections read
+  by running tasks.
 - **Shared HTTP session for Slurm REST calls.** pyslurmutils opened a new connection through the
   outbound proxy for every call; under load the proxy refused connections and one error failed the task.
   - Connections are now reused, and every call has a timeout (10 s to connect, 60 s to read).
@@ -69,6 +96,17 @@ Apache Airflow version the provider is pinned to: tag `3.3.1` pins `apache-airfl
 
 ### Upgrade notes
 
+- A task whose Slurm user is not the admin/service account (`slurm_user:` in the YAML, or a `SLURM_USER` environment
+  variable) now needs a `slurm_jwt_<user>` connection; it no longer uses `SLURM_JWT_<USER>` / `SLURM_JWT`.
+  To keep the old behaviour for more accounts, set
+  `AIRFLOW__ENSEMBLSLURM__ENV_FALLBACK_SLURM_USERS=svc_admin,team_a`.
+- As soon as a `slurm_jwt_<user>` connection exists for the admin/service account (for example
+  `slurm_jwt_svc_admin`), tasks that run as that account use its token instead
+  of `SLURM_JWT`. Create it with a valid token before removing the environment variable.
+- The connection has to be readable in both the worker and the triggerer. Airflow 3 serves both through
+  the Execution API, so no extra setup is needed.
+- Triggers deferred by this version carry a new `slurm_conn_id` argument. Rolling the provider back while
+  such tasks are deferred fails those triggers; let them finish first.
 - DAGs whose pipeline deliberately uses `errorStrategy 'ignore'` now fail when a task is ignored. Set
   `fail_on_ignore: false` for them, for example in `variation_search_index.yml`.
 - `objectscale` needs `apache-airflow-providers-amazon` in the Airflow image, and an Amazon Web Services
@@ -91,7 +129,7 @@ Pinned to Apache Airflow 3.3.1. Includes [#4] and [#6].
   `FAILED`, `OUT_OF_MEMORY` and `CANCELLED` are not restarted.
 - **Child-job cleanup.** When a head job ends in anything other than `COMPLETED`, its still-active child
   jobs (eHive workers and inner Nextflow tasks, named `<job_name>-…`) are cancelled, before any restart.
-- **Per-user Slurm tokens.** `SLURM_JWT_<USER>` (for example `SLURM_JWT_ENSOPS`) is used before the
+- **Per-user Slurm tokens.** `SLURM_JWT_<USER>` (for example `SLURM_JWT_TEAM_A`) is used before the
   shared `SLURM_JWT`, since slurmrestd runs a job as the token's owner.
 - `post_execute` logs a formatted summary table: task, job name and ID, status, directories and command.
 - Test suites for `HiveNextflowOperator`, `NextflowOperator`, `@ensemblslurm_task` and the Slack hook.

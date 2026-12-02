@@ -51,6 +51,7 @@ class _SlurmDecoratedOperator(DecoratedOperator, EnsemblBashOperator):
         op_args: tuple | None = None,
         op_kwargs: dict | None = None,
         job_name: str = "",
+        slurm_conn_id: str | None = None,
         slurm_uri: str | None = None,
         slurm_api_version: str | None = None,
         slurm_user: str | None = None,
@@ -76,6 +77,8 @@ class _SlurmDecoratedOperator(DecoratedOperator, EnsemblBashOperator):
             op_args: Positional arguments for the callable
             op_kwargs: Keyword arguments for the callable
             job_name: Custom name for the Slurm job
+            slurm_conn_id: Airflow connection with the Slurm user and JWT (default: slurm_jwt_ens2020,
+                then the SLURM_JWT* environment variables)
             slurm_uri: Slurm REST API URL
             slurm_api_version: Slurm API version
             slurm_user: Slurm username
@@ -110,6 +113,7 @@ class _SlurmDecoratedOperator(DecoratedOperator, EnsemblBashOperator):
             op_kwargs=self.op_kwargs,
             bash_command=bash_command,
             job_name=job_name,
+            slurm_conn_id=slurm_conn_id,
             slurm_uri=slurm_uri,
             slurm_api_version=slurm_api_version,
             slurm_user=slurm_user,

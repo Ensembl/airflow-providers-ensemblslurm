@@ -56,6 +56,84 @@ airflow standalone
 
 
 
+## Slurm credentials (connections)
+
+Each Airflow user keeps their Slurm JWT in an Airflow connection named `slurm_jwt_<airflow_username>`
+(`ensemblslurm.hooks.slurm.slurm_conn_id_for(username)` builds the name):
+
+| Field | Value |
+|---|---|
+| Connection type | `slurm` (registered by this provider) or `http` |
+| Host | slurmrestd URL, e.g. `https://codon-slurm-restd.ebi.ac.uk` |
+| Login | the Slurm account that owns the token; jobs run as this account |
+| Password | the JWT |
+| Extra | optional, `{"api_version": "0.0.42"}` |
+
+```shell
+airflow connections add slurm_jwt_vinay --conn-type slurm \
+    --conn-host https://codon-slurm-restd.ebi.ac.uk --conn-login vinay --conn-password "$JWT"
+```
+
+Use it from a task YAML (`slurm_conn_id: slurm_jwt_vinay`), an operator argument, or for a whole DAG with
+`default_args={"slurm_conn_id": "slurm_jwt_vinay"}`. It is never read from `dag_run.conf`.
+
+The credentials are resolved when the task runs, not when the DAG is parsed:
+
+1. `slurm_conn_id`, if set. Explicit `slurm_uri`, `slurm_api_version` and `cwd` still override the
+   connection; an explicit `slurm_user` must match its Login. If the connection does not exist, the task
+   fails.
+2. Otherwise `slurm_jwt_<slurm user>`, where the Slurm user is `slurm_user`, else `SLURM_USER`, else
+   `ens2020`. The connection's Login must be that user.
+3. If that connection does not exist, only the admin/service accounts in
+   `[ensemblslurm] env_fallback_slurm_users` (default `ens2020`) fall back to the environment, as before:
+   `SLURM_JWT_<USER>` (e.g. `SLURM_JWT_ENS2020`), then `SLURM_JWT`. A task for any other Slurm user fails,
+   so it can never run with another account's deployed token.
+
+An explicit `slurm_jwt` argument skips connections. The deferred trigger stores only the connection id and
+the triggerer reads the token itself, so the JWT is never written to the trigger table.
+
+Each run checks the token's `sun` (owner) and `exp` (expiry) claims. The signature is not checked, since
+only slurmrestd can do that.
+- **Token from a connection:** the task fails if the owner is not the connection's Login (slurmrestd would
+  run the job as the owner) or if the token has expired.
+- **Token from the environment:** both problems are only logged, so the fallback behaves as before.
+- **Any token:** a warning is logged when it expires within 14 days.
+
+If a connection is deleted while a task is deferred, the trigger stops and the task fails with that reason.
+It does not poll with the environment's token, which may belong to another user. The Slurm job keeps
+running; restore the connection and clear the task to reattach to it.
+
+### Each user sees only their own Slurm connection
+
+Airflow users are created per team (`ens2020`, `ensftp`, `compara`, ...). With
+`EnsemblFabAuthManager`, a non-admin user can list, create, edit (rotate the token), test and delete
+exactly one connection, `slurm_jwt_<their username>`; every other connection is hidden and returns 403.
+Users with a role in `[ensemblslurm] connection_admin_roles` (default `Admin`) see everything.
+
+Enable it in the API server, which already has `apache-airflow-providers-fab`:
+
+```yaml
+# Helm values, config.core
+auth_manager: "ensemblslurm.auth.fab_auth_manager.EnsemblFabAuthManager"
+```
+
+Give team users the `User` role plus a role with Connections permissions only, not `Op`, which would
+also open Variables, Pools and so on:
+
+```shell
+airflow roles create SlurmConnections
+airflow roles add-perms SlurmConnections -r Connections -a can_read can_create can_edit can_delete
+airflow roles add-perms SlurmConnections -r Connections Admin -a menu_access
+airflow users add-role -u compara -r SlurmConnections
+```
+
+Creating a connection sends its id only in the request body, so the provider registers a small API
+middleware (plugin `ensemblslurm_auth`) that passes the id to the auth manager. If the plugin is not
+loaded, non-admin users cannot create connections at all.
+
+This controls the UI and REST API only. A running task reads connections through the Execution API,
+which does not ask the auth manager, so any DAG can still use any connection id.
+
 ## Repository Structure
 
 ```bash
@@ -161,6 +239,7 @@ The `@ensemblslurm_task` decorator accepts all parameters from `EnsemblBashOpera
 
 - `memory_per_node`: Memory allocation (e.g., "2GB", "512MB")
 - `time_limit`: Time limit for the job (e.g., "1H", "2D")
+- `slurm_conn_id`: Airflow connection with the Slurm user and JWT (see [Slurm credentials](#slurm-credentials-connections))
 - `slurm_user`: Slurm username
 - `slurm_uri`: Slurm REST API URL
 - `job_name`: Custom job name
