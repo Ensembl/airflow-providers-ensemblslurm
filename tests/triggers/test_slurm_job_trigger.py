@@ -166,3 +166,74 @@ def test_unknown_counter_resets_on_known_status():
         event = _collect_first_event(trigger)
 
     assert event.payload["status"] == "COMPLETED"
+
+
+# ---------------------------------------------------------------------------
+# Slurm connection (slurm_conn_id): the trigger reads the token itself, never from the trigger table
+# ---------------------------------------------------------------------------
+
+def test_serialize_includes_connection_id():
+    _, kwargs = _trigger(slurm_conn_id="slurm_jwt_vinay").serialize()
+
+    assert kwargs["slurm_conn_id"] == "slurm_jwt_vinay"
+
+
+def test_legacy_serialized_trigger_without_connection_id():
+    """Triggers deferred before this version have no slurm_conn_id and keep using the environment."""
+    _, kwargs = _trigger().serialize()
+    kwargs.pop("slurm_conn_id")
+
+    assert SlurmJobTrigger(**kwargs).slurm_conn_id is None
+
+
+@mock.patch.dict("os.environ", {"SLURM_JWT": "env-token"}, clear=True)
+@mock.patch("ensemblslurm.operators.ensembl_bash.SlurmClientFactory.create_client")
+def test_job_service_uses_connection_token(create_client):
+    from ensemblslurm.hooks.slurm import SlurmConnectionSettings
+
+    settings = SlurmConnectionSettings("slurm_jwt_vinay", "https://x", "vinay", "conn-token", None)
+
+    async def aget(conn_id):
+        return settings
+
+    with mock.patch("ensemblslurm.hooks.slurm.aget_slurm_connection", side_effect=aget) as lookup:
+        asyncio.run(_trigger(slurm_user="vinay", slurm_conn_id="slurm_jwt_vinay")._aget_job_service())
+
+    lookup.assert_called_once_with("slurm_jwt_vinay")
+    config, _ = create_client.call_args.args
+    assert (config.user, config.token) == ("vinay", "conn-token")
+
+
+@mock.patch.dict("os.environ", {"SLURM_JWT": "env-token"}, clear=True)
+@mock.patch("ensemblslurm.operators.ensembl_bash.SlurmClientFactory.create_client")
+def test_connection_gone_reports_error_instead_of_using_environment(create_client):
+    """The env token may belong to another user who cannot see the job; report it to the task instead."""
+    async def aget(conn_id):
+        return None
+
+    with mock.patch("ensemblslurm.hooks.slurm.aget_slurm_connection", side_effect=aget):
+        event = _collect_first_event(_trigger(slurm_conn_id="slurm_jwt_gone"))
+
+    assert event.payload["status"] == "ERROR"
+    assert "slurm_jwt_gone" in event.payload["message"]
+    assert "may still be running" in event.payload["message"]
+    create_client.assert_not_called()
+
+
+@mock.patch.dict("os.environ", {}, clear=True)
+def test_missing_environment_token_reports_error_event():
+    """Before, a triggerer without SLURM_JWT crashed the trigger; now the task gets the reason."""
+    event = _collect_first_event(_trigger())
+
+    assert event.payload["status"] == "ERROR"
+    assert "Missing required SLURM configuration" in event.payload["message"]
+
+
+@mock.patch.dict("os.environ", {"SLURM_JWT": "env-token"}, clear=True)
+@mock.patch("ensemblslurm.operators.ensembl_bash.SlurmClientFactory.create_client")
+def test_job_service_without_connection_id_does_not_look_up(create_client):
+    with mock.patch("ensemblslurm.hooks.slurm.aget_slurm_connection") as lookup:
+        asyncio.run(_trigger()._aget_job_service())
+
+    lookup.assert_not_called()
+    assert create_client.call_args.args[0].token == "env-token"

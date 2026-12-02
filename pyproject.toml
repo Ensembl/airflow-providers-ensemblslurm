@@ -33,6 +33,10 @@ dependencies = [
 objectstore = [
     "apache-airflow-providers-amazon",
 ]
+# Per-user Slurm connections in the UI/API (ensemblslurm.auth.fab_auth_manager.EnsemblFabAuthManager)
+fab = [
+    "apache-airflow-providers-fab",
+]
 
 [project.urls]
 Homepage = "https://gitlab.ebi.ac.uk"

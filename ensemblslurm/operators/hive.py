@@ -155,6 +155,7 @@ class HiveNextflowOperator(EnsemblBashOperator):
         "slurm_uri",
         "slurm_api_version",
         "slurm_user",
+        "slurm_conn_id",
         "job_name",
     )
 
