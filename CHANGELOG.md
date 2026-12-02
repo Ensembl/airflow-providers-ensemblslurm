@@ -39,12 +39,13 @@ Apache Airflow version the provider is pinned to: tag `3.3.1` pins `apache-airfl
 - **Slurm credentials from Airflow connections.** Each user's JWT can live in a connection named
   `slurm_jwt_<airflow_username>` instead of a CI/CD-deployed environment variable.
   - New operator and `@ensemblslurm_task` parameter `slurm_conn_id`, usable in DAGs and task YAML.
-    Without it, `slurm_jwt_ens2020` is used when the task runs as `ens2020`.
-  - Without `slurm_conn_id`, the connection is `slurm_jwt_<slurm user>` (`slurm_jwt_ens2020` by default).
-  - Only the admin/service account (`ens2020`; configurable with `[ensemblslurm] env_fallback_slurm_users`)
+    Without it, a task that runs as Slurm user `svc_admin` uses `slurm_jwt_svc_admin`.
+  - Without `slurm_conn_id`, the connection is `slurm_jwt_<slurm user>`; the Slurm user defaults to
+    `DEFAULT_SLURM_USER` (the admin/service account).
+  - Only the admin/service account (`DEFAULT_SLURM_USER`; configurable with `[ensemblslurm] env_fallback_slurm_users`)
     may still fall back to the `SLURM_JWT_<USER>` / `SLURM_JWT` environment variables when its connection
     is missing. A task for any other Slurm user fails without its connection. Existing deployments keep
-    working: today every task runs as `ens2020`.
+    working while every task runs as the admin/service account.
   - New `slurm` connection type (`SlurmHook`), with UI fields for the slurmrestd URL, Slurm user and JWT.
     `http` connections work too.
   - Credentials are resolved when the task runs, so a DAG no longer needs a token to be parsed.
@@ -95,11 +96,12 @@ Apache Airflow version the provider is pinned to: tag `3.3.1` pins `apache-airfl
 
 ### Upgrade notes
 
-- A task whose Slurm user is not `ens2020` (`slurm_user:` in the YAML, or a `SLURM_USER` environment
+- A task whose Slurm user is not the admin/service account (`slurm_user:` in the YAML, or a `SLURM_USER` environment
   variable) now needs a `slurm_jwt_<user>` connection; it no longer uses `SLURM_JWT_<USER>` / `SLURM_JWT`.
   To keep the old behaviour for more accounts, set
-  `AIRFLOW__ENSEMBLSLURM__ENV_FALLBACK_SLURM_USERS=ens2020,ensops`.
-- As soon as a `slurm_jwt_ens2020` connection exists, tasks that run as `ens2020` use its token instead
+  `AIRFLOW__ENSEMBLSLURM__ENV_FALLBACK_SLURM_USERS=svc_admin,team_a`.
+- As soon as a `slurm_jwt_<user>` connection exists for the admin/service account (for example
+  `slurm_jwt_svc_admin`), tasks that run as that account use its token instead
   of `SLURM_JWT`. Create it with a valid token before removing the environment variable.
 - The connection has to be readable in both the worker and the triggerer. Airflow 3 serves both through
   the Execution API, so no extra setup is needed.
@@ -127,7 +129,7 @@ Pinned to Apache Airflow 3.3.1. Includes [#4] and [#6].
   `FAILED`, `OUT_OF_MEMORY` and `CANCELLED` are not restarted.
 - **Child-job cleanup.** When a head job ends in anything other than `COMPLETED`, its still-active child
   jobs (eHive workers and inner Nextflow tasks, named `<job_name>-…`) are cancelled, before any restart.
-- **Per-user Slurm tokens.** `SLURM_JWT_<USER>` (for example `SLURM_JWT_ENSOPS`) is used before the
+- **Per-user Slurm tokens.** `SLURM_JWT_<USER>` (for example `SLURM_JWT_TEAM_A`) is used before the
   shared `SLURM_JWT`, since slurmrestd runs a job as the token's owner.
 - `post_execute` logs a formatted summary table: task, job name and ID, status, directories and command.
 - Test suites for `HiveNextflowOperator`, `NextflowOperator`, `@ensemblslurm_task` and the Slack hook.
