@@ -2,7 +2,61 @@ from pyslurmutils.client import SlurmScriptRestClient
 from pyslurmutils.client import utils
 from pydantic import BaseModel
 from typing import Optional
+import logging
 import time
+
+logger = logging.getLogger(__name__)
+
+
+def _submission_time(job) -> int:
+    """Submit time of a slurmdb job record (seconds since epoch), 0 when the record has none."""
+    submission = getattr(getattr(job, "time", None), "submission", None)
+    # slurmrestd v0.0.40+ may wrap numbers as {"set": ..., "number": ...}
+    submission = getattr(submission, "number", submission)
+    try:
+        return int(submission or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def select_job_record(jobs, job_id, job_name: Optional[str] = None):
+    """
+    This job's record among `jobs`, as returned by /slurmdb/<ver>/job/<job_id>, or None.
+
+    Slurm job ids wrap round (codon reached ~67M and restarted; 51.35M ids were used in June 2026 and
+    again in December 2026), and accounting keeps the old jobs. The endpoint returns every job that ever
+    had this id, so jobs[0] can be a months-old COMPLETED job while ours is RUNNING. A job submitted a
+    few seconds ago may not be in accounting yet, and then the old job is the only record.
+
+    With `job_name`, only a record with this id and name is ours; if there is none, return None (not
+    found yet), never another job's record. Without it (callers that do not know the name), use the
+    most recently submitted record with this id.
+    """
+    def same_id(job):
+        try:
+            return int(getattr(job, "job_id", None)) == int(job_id)
+        except (TypeError, ValueError):
+            return False
+
+    candidates = [job for job in jobs if same_id(job)]
+    if job_name:
+        candidates = [job for job in candidates if getattr(job, "name", None) == job_name]
+    if not candidates:
+        if jobs:
+            logger.info(
+                f"slurmdb has no record for job {job_id}"
+                + (f" named {job_name!r}" if job_name else "")
+                + f", only {[(getattr(job, 'job_id', '?'), getattr(job, 'name', '?')) for job in jobs]} "
+                "(job id reused by older jobs); treating it as not found yet"
+            )
+        return None
+    chosen = max(candidates, key=_submission_time)
+    if len(jobs) > 1:
+        logger.info(
+            f"slurmdb returned {len(jobs)} records for job id {job_id} (reused id); using the one named "
+            f"{getattr(chosen, 'name', '?')!r} submitted at {_submission_time(chosen)}"
+        )
+    return chosen
 
 
 class SlurmJobStatus(BaseModel):
@@ -55,6 +109,7 @@ class EnsemblSlurmRestClient(SlurmScriptRestClient):
             request_options: Optional[dict] = None,
             max_retries: int = 3,
             retry_delay: int = 300,
+            job_name: Optional[str] = None,
     ) -> Optional[SlurmJobStatus]:
         """
         Retrieves the status of a job from the Slurm database with retry logic.
@@ -82,15 +137,15 @@ class EnsemblSlurmRestClient(SlurmScriptRestClient):
                 request_options=request_options,
             )
 
-            if not response or not getattr(response, "jobs", None):
+            job = select_job_record(response.jobs, job_id, job_name) if response and getattr(response, "jobs", None) else None
+            if job is None:
+                # Not in accounting (yet), or only older jobs that had the same id
                 job_status = SlurmJobStatus(
                     status="UNKNOWN",
                     reason="JOB_NOT_FOUND",
                     exit_code=1,
                 )
             else:
-                job = response.jobs[0]
-
                 state = job.state.current[0] if job.state and job.state.current else None
                 reason = job.state.reason if job.state else None
                 exit_code = None

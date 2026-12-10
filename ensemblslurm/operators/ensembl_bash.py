@@ -86,6 +86,30 @@ def format_kv_table(title: str, rows: List[tuple], width: int = 88) -> str:
 # skips finished tasks) can succeed; FAILED / OUT_OF_MEMORY / CANCELLED would just repeat.
 RESTARTABLE_STATES = frozenset({"TIMEOUT", "NODE_FAIL", "PREEMPTED"})
 
+# Base states of a job that is still queued or running. A task re-attaches only to such a job; any other
+# job with its name (COMPLETED, FAILED, OUT_OF_MEMORY, NODE_FAIL, PREEMPTED... still shown by the
+# controller for a few minutes after it ends) is finished, so the task submits a new one. A requeued job
+# is back to PENDING, so it counts as active.
+ACTIVE_JOB_STATES = frozenset({"PENDING", "RUNNING", "SUSPENDED"})
+
+
+def _job_base_state(job) -> Optional[str]:
+    """Base state of a /slurm/<ver>/jobs entry: job_state is a list (base state, then flags) or a string."""
+    state = getattr(job, "job_state", None)
+    if isinstance(state, (list, tuple)):
+        return state[0] if state else None
+    return state
+
+
+def _job_submit_time(job) -> int:
+    """Submit time of a /slurm/<ver>/jobs entry, 0 when unknown (v0.0.40+ wraps numbers as {set, number})."""
+    submit = getattr(job, "submit_time", None)
+    submit = getattr(submit, "number", submit)
+    try:
+        return int(submit or 0)
+    except (TypeError, ValueError):
+        return 0
+
 # Set in the job environment of an automatic restart (1, 2, ...); unset on the first submission.
 # The resubmitted script is the same text, and Nextflow refuses a -name it has already used in that
 # launch directory ("Run name ... has been already used"), so run names add a suffix from this.
@@ -555,21 +579,39 @@ class SlurmJobService:
 
     def get_job_status_and_id_by_name(self, job_name: str) -> Optional[tuple[int, str]] | None:
         """
-        Get job status by job name.
+        The still-active job named `job_name` (to re-attach to instead of submitting a duplicate).
+
+        Looks at the controller's job list (/slurm/<ver>/jobs, this user's jobs). Only jobs that are
+        PENDING, RUNNING or SUSPENDED count; finished jobs the controller still lists are ignored. If
+        several active jobs share the name, the most recently submitted one is used. The state comes
+        from the same listing, so there is no per-id lookup (job ids wrap round and can be ambiguous).
 
         Args:
             job_name: Job name
 
         Returns:
-            Job status if found, otherwise None
+            (job_id, state) of the active job, or None if there is none
         """
         try:
-            jobs = self.client.get_all_job_properties(all_users=False)
-            for job in jobs:
-                if job.name == job_name:
-                    return job.job_id, self.get_job_status(job.job_id)  # Log current status
-            self.logger.warning(f"No job found with name: {job_name}")
-            return None
+            jobs = self.client.get_all_job_properties(all_users=False) or []
+            same_name = [job for job in jobs if getattr(job, "name", None) == job_name]
+            active = [job for job in same_name if _job_base_state(job) in ACTIVE_JOB_STATES]
+            finished = [job for job in same_name if job not in active]
+            if finished:
+                self.logger.info(
+                    f"Ignoring finished job(s) named '{job_name}': "
+                    f"{[(job.job_id, _job_base_state(job)) for job in finished]}"
+                )
+            if not active:
+                self.logger.info(f"No active job found with name: {job_name}")
+                return None
+            if len(active) > 1:
+                self.logger.warning(
+                    f"{len(active)} active jobs named '{job_name}': "
+                    f"{[(job.job_id, _job_base_state(job)) for job in active]}; re-attaching to the newest"
+                )
+            job = max(active, key=_job_submit_time)
+            return int(job.job_id), _job_base_state(job)
         except Exception as e:
             self.logger.error(f"Failed to get job status by name {job_name}: {str(e)}")
             raise AirflowException(f"Failed to get job status by name: {str(e)}")
@@ -1209,28 +1251,20 @@ class EnsemblBashOperator(BashOperator):
                 )
                 return
 
-            # Submit a job if not already running
-            # Check Slurm Jobs Already Running with the same name to avoid resubmission and monitor the existing one instead
-            logging.info(f"Checking for existing SLURM jobs with name '{self.job_name}'")
+            # Re-attach to a job with this name that is still queued or running (e.g. the task's worker died
+            # while the job kept going); otherwise submit a new one.
+            logging.info(f"Checking for active SLURM jobs with name '{self.job_name}'")
             existing_job = self.job_service.get_job_status_and_id_by_name(self.job_name)
-            if existing_job is not None and existing_job[1] not in [
-                "COMPLETED",
-                "FAILED",
-                "CANCELLED",
-                "TIMEOUT",
-            ]:
+            if existing_job is not None:
                 self.job_info = JobInfo(
                     job_id=existing_job[0],
                     job_name=self.job_name,
                     bash_command=self.ensembl_cmd,
                     status=existing_job[1],
                 )
-                logging.warning(f"Found existing SLURM jobs with name '{self.job_name}': {existing_job}")
                 logging.warning(
-                    f"Monitoring Existing Job ID {existing_job[0]} with status {existing_job[1]} instead of submitting a new job"
-                )
-                logging.info(
-                    f"No existing SLURM job found with name '{self.job_name}', preparing to submit new job"
+                    f"Re-attaching to active SLURM job {existing_job[0]} ({existing_job[1]}) named "
+                    f"'{self.job_name}' instead of submitting a new job"
                 )
 
             else:

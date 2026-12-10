@@ -130,8 +130,13 @@ class SlurmJobTrigger(BaseTrigger):
                 # max_retries=1 disables the client's 5-minute sleep on UNKNOWN: UNKNOWN
                 # (e.g. job not yet visible in slurmdbd) is not terminal, so this loop
                 # simply checks again after poll_interval without holding a thread.
+                # job_name picks this job's record: Slurm job ids wrap round, so slurmdb can also
+                # return older jobs that had the same id.
                 job_status = await asyncio.to_thread(
-                    job_service.get_job_status_from_slurmdb, self.job_id, max_retries=1
+                    job_service.get_job_status_from_slurmdb,
+                    self.job_id,
+                    max_retries=1,
+                    job_name=self.job_name,
                 )
                 consecutive_errors = 0
             except Exception as e:
