@@ -92,7 +92,7 @@ def test_unknown_status_polls_again_without_client_sleep():
 
     assert event.payload["status"] == "COMPLETED"
     for call in job_service.get_job_status_from_slurmdb.call_args_list:
-        assert call.kwargs == {"max_retries": 1}
+        assert call.kwargs == {"max_retries": 1, "job_name": trigger.job_name}
 
 
 def test_client_single_attempt_does_not_sleep():
